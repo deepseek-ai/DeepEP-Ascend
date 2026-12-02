@@ -44,7 +44,8 @@ public:
             const int64_t& num_workspace_bytes, const int64_t& num_gpu_buffer_bytes,
             const int64_t& num_rdma_storage_bytes, const bool& use_huge1g_page,
             const int& num_cpu_timeout_secs, const int& num_gpu_timeout_secs,
-            const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr):
+            const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr,
+            DecodeCapabilities* decode_capabilities = nullptr):
         group(group),
         rank_idx(rank_idx), num_ranks(num_ranks),
         num_cpu_timeout_secs(num_cpu_timeout_secs),
@@ -62,7 +63,7 @@ public:
         const int num_scaleout_jetties = runtime->get_num_vec_cores();
         hcomm_context = std::make_shared<HCommContext>(
             group, rank_idx, num_ranks, num_bytes, num_scaleup_jetties, num_scaleout_jetties,
-            num_cpu_timeout_secs, use_huge1g_page, shared_memory);
+            num_cpu_timeout_secs, use_huge1g_page, shared_memory, decode_capabilities);
         physical_domain_size = std::make_tuple(hcomm_context->num_scaleout_ranks, hcomm_context->num_scaleup_ranks);
         symmetric_memory = hcomm_context->memory;
         workspace = symmetric_memory->ptr;
