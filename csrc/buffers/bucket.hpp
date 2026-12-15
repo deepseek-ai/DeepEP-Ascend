@@ -56,7 +56,7 @@ public:
             num_workspace_bytes + num_storage_bytes, use_huge1g_page);
         auto* buffer = math::advance_ptr<void>(symmetric_memory->ptr, num_workspace_bytes);
         // Tensor views retain the allocation independently of the communication contexts.
-        storage = torch::from_blob(buffer, {num_storage_bytes}, [symmetric_memory = symmetric_memory](void*) {},
+        storage = at_npu::native::from_blob(buffer, {num_storage_bytes}, [symmetric_memory = symmetric_memory](void*) {},
                                    torch::TensorOptions().dtype(torch::kByte).device(TORCH_DEVICE_NPU));
     }
 
