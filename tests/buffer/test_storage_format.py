@@ -35,6 +35,8 @@ def test_loop(local_rank: int, num_local_ranks: int) -> None:
             explicitly_destroy=True, use_huge1g_page=False)
         try:
             check_storage(buffer.runtime.lb_storage[:32], group)
+            buffer.resize(2 * alignment, alignment)
+            check_storage(buffer.runtime.lb_storage[:32], group)
         finally:
             buffer.destroy()
 
