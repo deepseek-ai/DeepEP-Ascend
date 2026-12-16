@@ -63,7 +63,19 @@ public:
     } while (0)
 #endif
 
-// CANN declares HcclGetErrorString in its HCCL headers and exports it from libhcomm.so, so linking libhccl.so is not required.
+// CANN declares HcclGetErrorString in its HCCL headers and exports it from libhcomm.so.
+#ifndef HCCL_CHECK
+#define HCCL_CHECK(cmd) \
+    do { \
+        const auto e = (cmd); \
+        if (e != 0) { \
+            std::stringstream ss; \
+            ss << "Error code: " << static_cast<int>(e) << ", detail: " << HcclGetErrorString(static_cast<HcclResult>(e)); \
+            throw EPException("HCCL runtime", __FILE__, __LINE__, ss.str()); \
+        } \
+    } while (0)
+#endif
+
 #ifndef HCOMM_CHECK
 #define HCOMM_CHECK(cmd) \
     do { \
