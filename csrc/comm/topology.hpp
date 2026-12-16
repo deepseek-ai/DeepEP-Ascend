@@ -10,6 +10,7 @@ namespace deep_ep::comm {
 struct Topology {
     int num_scaleup_ranks;
     std::string scaleup_eid;
+    bool use_mesh_scaleup = false;
 };
 
 // Collective on the first call for `group` and cached locally for subsequent calls.
