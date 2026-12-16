@@ -20,6 +20,12 @@ class StreamCacheTest(unittest.TestCase):
                 'hccl/hccl.h': '#pragma once\n',
                 'torch/python.h': '#pragma once\n',
                 'torch_npu/csrc/aten/common/from_blob.h': '#pragma once\n',
+                'torch_npu/csrc/core/npu/NPUGraphsUtils.h': r'''
+#pragma once
+namespace c10_npu {
+inline bool isStreamCapturingMayInitCtx(int) { return false; }
+}
+''',
                 'torch_npu/csrc/core/npu/NPUStream.h': r'''
 #pragma once
 #include <array>
@@ -29,6 +35,7 @@ inline thread_local int current_device = 0;
 inline std::array<int, 2> allocations{};
 struct NPUStream {
     int device, id;
+    int stream() const { return id; }
     int device_index() const { return device; }
     bool operator==(const NPUStream&) const = default;
 };
