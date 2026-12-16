@@ -99,7 +99,7 @@ class EventOverlapHookTests(unittest.TestCase):
         self.assertEqual(self.overlap.current_stream_wait(release_handle=True), "done")
         self.assertIsNone(self.overlap.event)
 
-    def test_native_wait_failure_does_not_consume_hook(self):
+    def test_native_wait_failure_consumes_hook_and_releases_handle(self):
         hook = Mock()
         self.overlap.register_hook_after_wait(hook)
         with (
@@ -110,8 +110,9 @@ class EventOverlapHookTests(unittest.TestCase):
             ),
             self.assertRaises(RuntimeError),
         ):
-            self.overlap.wait()
-        self.assertIs(self.overlap.hook_after_wait, hook)
+            self.overlap.current_stream_wait(release_handle=True)
+        self.assertIsNone(self.overlap.event)
+        self.assertIsNone(self.overlap.hook_after_wait)
         hook.assert_not_called()
 
 
