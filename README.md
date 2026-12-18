@@ -249,6 +249,7 @@ Set environment variables consistently on every rank, before importing the packa
 | Variable | Use |
 | --- | --- |
 | `EP_AVOID_RECORD_STREAM` | Required for Bucket operations; EP retains URMA sources through epilogue captures independently of this flag |
+| `EP_USE_DIRECT_CLOS_EID` | Set to `1` on a CTP-capable layer-1 CLOS fabric to use the topology EID directly when unrelated endpoint IP lookups fail. Disabled by default. Groups spanning multiple scale-up domains still enumerate endpoints. |
 | `EP_BUFFER_DEBUG` | Print EP buffer initialization diagnostics; unset to disable |
 | `EP_DISABLE_BARRIER_PROFILING` | Disable the extra per-iteration synchronization used by benchmark helpers |
 

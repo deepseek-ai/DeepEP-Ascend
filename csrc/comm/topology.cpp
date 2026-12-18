@@ -28,6 +28,7 @@ namespace py = pybind11;
 
 struct LocalTopology {
     std::string instance, plane, eid;
+    int physical_device_id = -1;
 };
 
 struct TopologyReport {
@@ -95,7 +96,7 @@ LocalTopology read_local_topology() {
         const auto addr_info = layer_info["rank_addr_list"][py::int_(0)];
         LocalTopology local_topology{layer_info["net_instance_id"].cast<std::string>(),
                                      addr_info["plane_id"].cast<std::string>(),
-                                     addr_info["addr"].cast<std::string>()};
+                                     addr_info["addr"].cast<std::string>(), physical_device_id};
         TORCH_CHECK(not local_topology.instance.empty() and local_topology.instance.size() < sizeof(TopologyReport{}.instance) and
                     not local_topology.plane.empty() and local_topology.plane.size() < sizeof(TopologyReport{}.plane),
                     "invalid scale-up instance or plane ID in topology report");
@@ -149,7 +150,7 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
             errors += "rank " + std::to_string(rank) + ": " + peers[rank].error + "; ";
     TORCH_CHECK(errors.empty(), "scale-up topology discovery failed: ", errors);
     const auto num_scaleup_ranks = infer_scaleup_ranks(peers);
-    return cache_topology(group, {num_scaleup_ranks, local.eid});
+    return cache_topology(group, {num_scaleup_ranks, local.eid, local.physical_device_id});
 }
 
 std::tuple<int, int> get_physical_domain_size(const ProcessGroup& group) {

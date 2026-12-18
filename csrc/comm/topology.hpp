@@ -10,6 +10,7 @@ namespace deep_ep::comm {
 struct Topology {
     int num_scaleup_ranks;
     std::string scaleup_eid;
+    int physical_device_id = -1;
 };
 
 // Collective on the first call for `group` and cached locally for subsequent calls.

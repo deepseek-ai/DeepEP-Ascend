@@ -21,6 +21,9 @@
 #include <deep_ep/common/exception.hpp>
 #include <deep_ep/layout/common/context.hpp>
 
+#include <deep_jit/utils/env.hpp>
+
+#include "scaleup_endpoint.hpp"
 #include "symmetric.hpp"
 #include "../../comm/topology.hpp"
 
@@ -132,7 +135,7 @@ struct HCommContext {
             if (num_scaleout_ranks > 1)
                 local.scaleout = create_scaleout_endpoints();
             if (num_scaleup_ranks > 1)
-                create_scaleup_endpoints(topology.scaleup_eid, local);
+                create_scaleup_endpoints(topology, local);
             const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
             if (num_scaleup_ranks > 1) {
                 acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
@@ -247,36 +250,31 @@ private:
     // Every scale-up peer shares one local endpoint, so the whole block needs a single port. The
     // endpoints themselves stay one per channel: a shared endpoint would share one Jetty, which
     // the concurrent AIVs cannot use.
-    void create_scaleup_endpoints(const std::string& scaleup_eid, PeerEndpoints& local) {
+    void create_scaleup_endpoints(const comm::Topology& topology, PeerEndpoints& local) {
         // The scale-up layer gives every rank one address shared by all of its peers, so the local
         // endpoint is that address rather than one of the node-local mesh ports.
-        EP_HOST_ASSERT(not scaleup_eid.empty() and "scale-up topology has no endpoint");
-        const auto eid = from_hex(scaleup_eid);
-        EP_HOST_ASSERT(eid.size() == sizeof(CommAddr{}.eid) and "the scale-up endpoint id is malformed");
-        std::optional<EndpointDesc> desc;
-        for (const auto& candidate: enumerate_local_endpoints())
-            if (candidate.protocol == COMM_PROTOCOL_UBC_CTP and
-                std::memcmp(candidate.commAddr.raws, eid.data(), eid.size()) == 0)
-                desc = candidate;
-        EP_HOST_ASSERT(desc.has_value() and "the device reports no UBC_CTP endpoint");
+        EP_HOST_ASSERT(not topology.scaleup_eid.empty() and "scale-up topology has no endpoint");
+        const auto desc = comm::select_scaleup_endpoint(
+            from_hex(topology.scaleup_eid), topology.physical_device_id, num_scaleout_ranks,
+            deep_jit::get_env<bool>("EP_USE_DIRECT_CLOS_EID", false), enumerate_local_endpoints);
         EP_HOST_ASSERT(math::max(num_scaleup_jetties, num_scaleup_ranks - 1) <= kNumMaxScaleupRanks);
 
         const auto mem = registration();
         scaleup_jetty_endpoints.resize(num_scaleup_jetties);
         scaleup_jetty_mem_handles.resize(num_scaleup_jetties);
         for (int i = 0; i < num_scaleup_jetties; ++ i) {
-            HCOMM_CHECK(HcommEndpointCreate(&*desc, &scaleup_jetty_endpoints[i]));
+            HCOMM_CHECK(HcommEndpointCreate(&desc, &scaleup_jetty_endpoints[i]));
             HCOMM_CHECK(HcommMemReg(scaleup_jetty_endpoints[i], buffer_uid.c_str(), &mem,
                                     &scaleup_jetty_mem_handles[i]));
         }
 
         // The block-wide read/write mapping uses its own UB_MEM endpoint, like HCCL.
-        auto mem_desc = *desc;
+        auto mem_desc = desc;
         mem_desc.protocol = COMM_PROTOCOL_UB_MEM;
         HCOMM_CHECK(HcommEndpointCreate(&mem_desc, &scaleup_mem_endpoint));
         HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoint, buffer_uid.c_str(), &mem, &scaleup_mem_handle));
         local.scaleup_mem = {mem_desc, get_listen_port(scaleup_mem_endpoint)};
-        local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
+        local.scaleup = {desc, get_listen_port(scaleup_jetty_endpoints.front())};
     }
 
     HcommChannelDesc make_peer_desc(const EndpointEntry& remote) const {
