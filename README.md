@@ -308,6 +308,10 @@ python tests/utils/test_gate.py
 
 The test helpers in [envs.py](deep_ep/utils/envs.py) interpret `WORLD_SIZE` and `RANK` as node count and node index, and spawn `--num-processes` local workers. Multi-node invocations also require a shared `MASTER_ADDR` and `MASTER_PORT`; these launch conventions do not imply that every topology is supported by the current backend.
 
+## Community forks
+
+- [Ascend/DeepEP](https://github.com/Ascend/DeepEP) - Maintained by Huawei Ascend in collaboration with South China University of Technology (SCUT), providing CANN SHMEM-based high-throughput and low-latency MoE communication optimizations for Atlas 950 SuperPoD and other Ascend platforms.
+
 ## Acknowledgement
 
 DeepEP-Ascend is built on top of Huawei's HCCL/HCOMM, UBMEM and URMA communication stack. Thanks to the asc-comm team for their support!
