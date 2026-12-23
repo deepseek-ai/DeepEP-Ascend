@@ -31,6 +31,11 @@ def per_token_cast_to_fp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     assert x.dim() == 2
     m, n = x.shape
     aligned_n = align(n, 128)
+    if m == 0:
+        # The block count cannot be inferred from zero rows. Allocate scales
+        # with unit inner stride so the dispatch path can view them as int16.
+        return x.new_empty((m, n), dtype=torch.float8_e4m3fn), x.new_empty((m, aligned_n // 128), dtype=torch.float32)
+
     x_padded = torch.nn.functional.pad(x, (0, aligned_n - n), mode='constant', value=0)
     x_padded_view = x_padded.view(m, -1, 128)
     x_amax = x_padded_view.abs().float().amax(dim=2).view(m, -1).clamp(1e-4)
