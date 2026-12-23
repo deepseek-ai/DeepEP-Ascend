@@ -127,7 +127,7 @@ if __name__ == '__main__':
         f'{torch_npu_dir}/lib',
     ] + torch_library_paths()
 
-    libraries = ['ascendcl', 'hcomm', 'torch_npu', 'topoaddrinfo']
+    libraries = ['ascendcl', 'hccl', 'hcomm', 'torch_npu', 'topoaddrinfo']
     extra_link_args = [
         f'-Wl,-rpath,{ascend_home}/lib64',
         '-Wl,-Bsymbolic-functions',

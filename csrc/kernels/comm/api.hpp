@@ -19,6 +19,7 @@ namespace deep_ep::comm {
 
 class Context {
     std::shared_ptr<symmetric::SymmetricMemory> symmetric_memory;
+    const bool use_scaleup_jetties;
     bool finalized = false;
     std::tuple<int, int> physical_domain_size;
 
@@ -44,7 +45,9 @@ public:
             const int64_t& num_workspace_bytes, const int64_t& num_gpu_buffer_bytes,
             const int64_t& num_rdma_storage_bytes, const bool& use_huge1g_page,
             const int& num_cpu_timeout_secs, const int& num_gpu_timeout_secs,
-            const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr):
+            const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr,
+            const bool use_scaleup_jetties = true):
+        use_scaleup_jetties(use_scaleup_jetties),
         group(group),
         rank_idx(rank_idx), num_ranks(num_ranks),
         num_cpu_timeout_secs(num_cpu_timeout_secs),
@@ -58,7 +61,7 @@ public:
         EP_HOST_ASSERT(num_gpu_buffer_bytes >= 0 and num_rdma_storage_bytes >= 0);
         const auto num_bytes = num_workspace_bytes + math::align(num_gpu_buffer_bytes + num_rdma_storage_bytes,
                                                                 kNumAllocationAlignmentBytes);
-        const int num_scaleup_jetties = runtime->get_num_vec_cores();
+        const int num_scaleup_jetties = use_scaleup_jetties ? runtime->get_num_vec_cores() : 0;
         const int num_scaleout_jetties = runtime->get_num_vec_cores();
         hcomm_context = std::make_shared<HCommContext>(
             group, rank_idx, num_ranks, num_bytes, num_scaleup_jetties, num_scaleout_jetties,
@@ -174,8 +177,9 @@ public:
         EP_HOST_ASSERT(symmetric_memory.use_count() == 2 and "Resizing shared symmetric memory is not supported");
         const auto num_bytes = num_workspace_bytes + math::align(num_gpu_buffer_bytes + num_rdma_storage_bytes,
                                                                  kNumAllocationAlignmentBytes);
+        const int num_scaleup_jetties = use_scaleup_jetties ? runtime->get_num_vec_cores() : 0;
         auto new_hcomm_context = std::make_shared<HCommContext>(
-            group, rank_idx, num_ranks, num_bytes, runtime->get_num_vec_cores(), runtime->get_num_vec_cores(),
+            group, rank_idx, num_ranks, num_bytes, num_scaleup_jetties, runtime->get_num_vec_cores(),
             num_cpu_timeout_secs, use_huge1g_page,
             nullptr);
 

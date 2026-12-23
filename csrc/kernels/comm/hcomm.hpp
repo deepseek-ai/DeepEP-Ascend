@@ -14,6 +14,10 @@
 #include <optional>
 
 #include <acl/acl.h>
+#include <hccl/hccl.h>
+#include <hccl/hccl_comm.h>
+#include <hccl/hccl_res.h>
+#include <hccl/hccl_rank_graph.h>
 #include <hcomm/hcomm_res.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
@@ -109,7 +113,7 @@ struct HCommContext {
         EP_HOST_ASSERT(num_ranks % num_scaleup_ranks == 0);
         num_scaleout_ranks = num_ranks / num_scaleup_ranks;
         EP_HOST_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks);
-        EP_HOST_ASSERT(num_scaleup_ranks == 1 or num_scaleup_jetties > 0);
+        EP_HOST_ASSERT(num_scaleup_jetties >= 0);
         EP_HOST_ASSERT(num_scaleout_ranks == 1 or num_scaleout_jetties > 0);
 
         this->num_scaleup_jetties = num_scaleup_ranks > 1 ? num_scaleup_jetties : 0;
@@ -128,18 +132,28 @@ struct HCommContext {
         layout::DeviceContext host_device_context{};
 
         if (num_ranks > 1) {
-            PeerEndpoints local{};
-            if (num_scaleout_ranks > 1)
-                local.scaleout = create_scaleout_endpoints();
-            if (num_scaleup_ranks > 1)
-                create_scaleup_endpoints(topology.scaleup_eid, local);
-            const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
-            if (num_scaleup_ranks > 1) {
-                acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
-                acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+            const bool use_mesh_scaleup_mem = topology.use_mesh_scaleup and num_scaleup_ranks > 1;
+            if (use_mesh_scaleup_mem) {
+                EP_HOST_ASSERT(this->num_scaleup_jetties == 0 and
+                               "L0 mesh scale-up without a CLOS layer 1 only supports UBMEM-only buffers");
+                acquire_scaleup_mem_channels_hccl(group);
             }
-            if (num_scaleout_ranks > 1)
-                acquire_scaleout_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+            const bool need_hcomm_scaleup = not use_mesh_scaleup_mem and num_scaleup_ranks > 1;
+            if (need_hcomm_scaleup or num_scaleout_ranks > 1) {
+                PeerEndpoints local{};
+                if (num_scaleout_ranks > 1)
+                    local.scaleout = create_scaleout_endpoints();
+                if (need_hcomm_scaleup)
+                    create_scaleup_endpoints(topology.scaleup_eid, local);
+                const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
+                if (need_hcomm_scaleup) {
+                    acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
+                    if (this->num_scaleup_jetties > 0)
+                        acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+                }
+                if (num_scaleout_ranks > 1)
+                    acquire_scaleout_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+            }
         }
 
         ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&device_context), sizeof(layout::DeviceContext),
@@ -176,6 +190,8 @@ struct HCommContext {
     }
 
 private:
+    HcclComm hccl_comm = nullptr;
+    HcclMemHandle hccl_scaleup_mem_handle = nullptr;
     HcommMemHandle scaleup_mem_handle = nullptr;
     // HCOMM borrows channelName until channel destruction.
     std::vector<std::string> scaleup_mem_channel_names;
@@ -276,7 +292,8 @@ private:
         HCOMM_CHECK(HcommEndpointCreate(&mem_desc, &scaleup_mem_endpoint));
         HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoint, buffer_uid.c_str(), &mem, &scaleup_mem_handle));
         local.scaleup_mem = {mem_desc, get_listen_port(scaleup_mem_endpoint)};
-        local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
+        if (num_scaleup_jetties > 0)
+            local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
     }
 
     HcommChannelDesc make_peer_desc(const EndpointEntry& remote) const {
@@ -321,12 +338,9 @@ private:
     }
 
     // Match registration by tag and size; UB_MEM may leave the memory type unset.
-    uint64_t find_remote_registration(ChannelHandle channel) const {
-        uint32_t num_mems = 0;
-        CommMem* remote_mems = nullptr;
-        char** mem_tags = nullptr;
-        HCOMM_CHECK(HcommChannelGetRemoteMems(channel, &num_mems, &remote_mems, &mem_tags));
-
+    uint64_t find_remote_registration_in_list(const uint32_t& num_mems, const CommMem* remote_mems,
+                                              char* const* mem_tags) const {
+        EP_HOST_ASSERT(num_mems > 0 and remote_mems != nullptr and mem_tags != nullptr);
         uint64_t peer_ptr = 0;
         int num_matches = 0;
         for (uint32_t mem_idx = 0; mem_idx < num_mems; ++ mem_idx) {
@@ -339,6 +353,116 @@ private:
         EP_HOST_ASSERT(num_matches == 1 and "the peer registration is not unique");
         EP_HOST_ASSERT(peer_ptr != 0);
         return peer_ptr;
+    }
+
+    uint64_t find_remote_registration(ChannelHandle channel) const {
+        uint32_t num_mems = 0;
+        CommMem* remote_mems = nullptr;
+        char** mem_tags = nullptr;
+        HCOMM_CHECK(HcommChannelGetRemoteMems(channel, &num_mems, &remote_mems, &mem_tags));
+        return find_remote_registration_in_list(num_mems, remote_mems, mem_tags);
+    }
+
+    static std::string get_hccl_group_name(const comm::ProcessGroup& group, const int& rank_idx) {
+        namespace py = pybind11;
+        const auto npu_device = py::module_::import("torch").attr("device")("npu");
+        const auto backend = py::cast(group).attr("_get_backend")(npu_device);
+        EP_HOST_ASSERT(py::hasattr(backend, "get_hccl_comm_name") and
+                       "L0 mesh UBMEM fallback requires an HCCL-backed ProcessGroup");
+        return backend.attr("get_hccl_comm_name")(rank_idx).cast<std::string>();
+    }
+
+    std::optional<HcclChannelDesc> make_hccl_ubmem_desc(uint32_t layer, int peer_rank_idx) {
+        CommLink* links = nullptr;
+        uint32_t num_links = 0;
+        HCCL_CHECK(HcclRankGraphGetLinks(hccl_comm, layer, static_cast<uint32_t>(rank_idx),
+                                         static_cast<uint32_t>(peer_rank_idx), &links, &num_links));
+        for (uint32_t i = 0; i < num_links; ++ i) {
+            const auto& link = links[i];
+            const auto proto = link.linkAttr.linkProtocol;
+            if (proto != COMM_PROTOCOL_UB_MEM)
+                continue;
+
+            HcclChannelDesc desc;
+            HCCL_CHECK(HcclChannelDescInit(&desc, 1));
+            desc.remoteRank = static_cast<uint32_t>(peer_rank_idx);
+            desc.channelProtocol = proto;
+            desc.localEndpoint.protocol = link.srcEndpointDesc.protocol;
+            desc.localEndpoint.commAddr = link.srcEndpointDesc.commAddr;
+            desc.localEndpoint.loc = link.srcEndpointDesc.loc;
+            desc.remoteEndpoint.protocol = link.dstEndpointDesc.protocol;
+            desc.remoteEndpoint.commAddr = link.dstEndpointDesc.commAddr;
+            desc.remoteEndpoint.loc = link.dstEndpointDesc.loc;
+            desc.notifyNum = 3;
+            desc.memHandles = &hccl_scaleup_mem_handle;
+            desc.memHandleNum = 1;
+            return desc;
+        }
+        return std::nullopt;
+    }
+
+    // Fallback for mesh platforms without CLOS layer 1: resolve per-peer UB_MEM
+    // endpoints through HCCL's rank graph and acquire AIV UBMEM channels directly.
+    void acquire_scaleup_mem_channels_hccl(const comm::ProcessGroup& group) {
+        const auto num_peers = num_scaleup_ranks - 1;
+        if (num_peers == 0)
+            return;
+
+        const auto hccl_group_name = get_hccl_group_name(group, rank_idx);
+        pybind11::gil_scoped_release release;
+
+        EP_HOST_ASSERT(not hccl_group_name.empty() and "empty HCCL communicator name");
+        EP_HOST_ASSERT(buffer_uid.size() <= HCCL_RES_TAG_MAX_LEN and
+                       "buffer UID exceeds HCCL_RES_TAG_MAX_LEN");
+        HCCL_CHECK(HcclCommGetHandleWithName(hccl_group_name.c_str(), &hccl_comm));
+
+        const auto mem = registration();
+        HCCL_CHECK(HcclCommMemReg(hccl_comm, buffer_uid.c_str(), &mem, &hccl_scaleup_mem_handle));
+
+        uint32_t* layers = nullptr;
+        uint32_t num_layers = 0;
+        HCCL_CHECK(HcclRankGraphGetLayers(hccl_comm, &layers, &num_layers));
+        EP_HOST_ASSERT(num_layers > 0 and layers != nullptr);
+        std::vector<uint32_t> candidates(layers, layers + num_layers);
+        if (candidates.size() > 1)
+            std::swap(candidates[0], candidates[1]);
+
+        std::vector<HcclChannelDesc> descs;
+        for (const auto candidate: candidates) {
+            std::vector<HcclChannelDesc> trial;
+            trial.reserve(num_peers);
+            bool supported = true;
+            for (int slot = 0; slot < num_peers; ++ slot) {
+                const auto peer_rank_idx = scaleup_peer_rank(slot);
+                auto desc = make_hccl_ubmem_desc(candidate, peer_rank_idx);
+                if (not desc.has_value()) {
+                    supported = false;
+                    break;
+                }
+                trial.push_back(*desc);
+            }
+            if (supported) {
+                descs = std::move(trial);
+                break;
+            }
+        }
+        EP_HOST_ASSERT(static_cast<int>(descs.size()) == num_peers and
+                       "no HCCL rank-graph layer provides UB_MEM links to every scale-up peer");
+
+        std::vector<ChannelHandle> channels(descs.size(), 0);
+        HCCL_CHECK(HcclChannelAcquire(hccl_comm, CommEngine::COMM_ENGINE_AIV,
+                                      descs.data(), static_cast<uint32_t>(descs.size()),
+                                      channels.data()));
+
+        for (size_t i = 0; i < descs.size(); ++ i) {
+            const auto peer_rank_idx = static_cast<int>(descs[i].remoteRank);
+            uint32_t num_mems = 0;
+            CommMem* remote_mems = nullptr;
+            char** mem_tags = nullptr;
+            HCCL_CHECK(HcclChannelGetRemoteMems(hccl_comm, channels[i], &num_mems, &remote_mems, &mem_tags));
+            scaleup_peer_ptrs[peer_rank_idx % num_scaleup_ranks] =
+                find_remote_registration_in_list(num_mems, remote_mems, mem_tags);
+        }
     }
 
     // One UBMEM channel per non-self peer of this rank's scale-up block; resolves

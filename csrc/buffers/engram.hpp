@@ -36,7 +36,8 @@ public:
         EP_HOST_ASSERT(num_rdma_storage_bytes > 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
         context = std::make_shared<comm::Context>(
             group, rank_idx, num_ranks, sizeof(layout::EngramWorkspace), num_gpu_bytes,
-            num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs);
+            num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs,
+            nullptr, /*use_scaleup_jetties=*/false);
         main_context = context;
         auto& workspace = *static_cast<layout::EngramWorkspace*>(context->workspace);
         context->set_barrier_signals(&workspace.barrier_signals);

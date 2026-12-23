@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -28,6 +29,7 @@ namespace py = pybind11;
 
 struct LocalTopology {
     std::string instance, plane, eid;
+    bool is_mesh = false;
 };
 
 struct TopologyReport {
@@ -36,7 +38,13 @@ struct TopologyReport {
     char plane[1024];
     // Truncated to 255 bytes.
     char error[256];
+    uint8_t is_mesh;
 };
+
+bool is_valid_eid(const std::string& eid) {
+    return eid.size() == 32 and
+           eid.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+}
 
 using WeakGroup = c10::weak_intrusive_ptr<c10d::ProcessGroup>;
 std::mutex topology_cache_mutex;
@@ -86,28 +94,52 @@ LocalTopology read_local_topology() {
     }
     TORCH_CHECK(static_cast<bool>(local_rank_info), "cannot identify physical device ", physical_device_id);
 
+    py::object layer0_info;
     for (const auto layer_info: local_rank_info["level_list"]) {
-        // Layer 1 carries one address per rank, unlike mesh.
-        if (py::int_(layer_info["net_layer"]).cast<int>() != 1)
-            continue;
-        TORCH_CHECK(layer_info["net_type"].cast<std::string>() == "CLOS",
-                    "automatic scale-up discovery requires a CLOS layer 1");
-        const auto addr_info = layer_info["rank_addr_list"][py::int_(0)];
-        LocalTopology local_topology{layer_info["net_instance_id"].cast<std::string>(),
-                                     addr_info["plane_id"].cast<std::string>(),
-                                     addr_info["addr"].cast<std::string>()};
-        TORCH_CHECK(not local_topology.instance.empty() and local_topology.instance.size() < sizeof(TopologyReport{}.instance) and
-                    not local_topology.plane.empty() and local_topology.plane.size() < sizeof(TopologyReport{}.plane),
-                    "invalid scale-up instance or plane ID in topology report");
-        TORCH_CHECK(addr_info["addr_type"].cast<std::string>() == "EID" and local_topology.eid.size() == 32 and
-                    local_topology.eid.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos,
-                    "scale-up layer has no valid EID endpoint");
-        return local_topology;
+        const int net_layer = py::int_(layer_info["net_layer"]).cast<int>();
+        // Prefer layer 1 (single address per rank, CLOS).
+        if (net_layer == 1) {
+            TORCH_CHECK(layer_info["net_type"].cast<std::string>() == "CLOS",
+                        "automatic scale-up discovery requires a CLOS layer 1");
+            const auto addr_info = layer_info["rank_addr_list"][py::int_(0)];
+            LocalTopology local_topology{layer_info["net_instance_id"].cast<std::string>(),
+                                         addr_info["plane_id"].cast<std::string>(),
+                                         addr_info["addr"].cast<std::string>(),
+                                         false};
+            TORCH_CHECK(not local_topology.instance.empty() and local_topology.instance.size() < sizeof(TopologyReport{}.instance) and
+                        not local_topology.plane.empty() and local_topology.plane.size() < sizeof(TopologyReport{}.plane),
+                        "invalid scale-up instance or plane ID in topology report");
+            TORCH_CHECK(addr_info["addr_type"].cast<std::string>() == "EID" and is_valid_eid(local_topology.eid),
+                        "scale-up layer has no valid EID endpoint");
+            return local_topology;
+        }
+        if (net_layer == 0 and not static_cast<bool>(layer0_info))
+            layer0_info = py::reinterpret_borrow<py::object>(layer_info);
     }
-    TORCH_CHECK(false, "the device reports no scale-up network layer 1");
+
+    // Fallback for L0 EID mesh platforms without a CLOS layer 1.
+    if (static_cast<bool>(layer0_info)) {
+        const auto instance = layer0_info["net_instance_id"].cast<std::string>();
+        TORCH_CHECK(not instance.empty() and instance.size() < sizeof(TopologyReport{}.instance),
+                    "invalid scale-up instance ID in layer 0 topology report");
+        bool has_valid_eid = false;
+        for (const auto addr_info: layer0_info["rank_addr_list"]) {
+            if (addr_info["addr_type"].cast<std::string>() == "EID" and
+                is_valid_eid(addr_info["addr"].cast<std::string>())) {
+                has_valid_eid = true;
+                break;
+            }
+        }
+        TORCH_CHECK(has_valid_eid, "scale-up layer 0 has no valid EID endpoint");
+        return LocalTopology{instance, "", "", true};
+    }
+    TORCH_CHECK(false, "the device reports no supported scale-up network layer (layer 1 CLOS or layer 0 EID mesh)");
 }
 
 int infer_scaleup_ranks(const std::vector<TopologyReport>& peers) {
+    for (size_t rank = 0; rank < peers.size(); ++ rank)
+        TORCH_CHECK(peers[rank].is_mesh == peers[0].is_mesh,
+                    "group ranks do not agree on scale-up topology mode (CLOS vs mesh)");
     std::map<std::string, int> counts;
     for (const auto& peer: peers)
         ++ counts[peer.instance];
@@ -117,7 +149,7 @@ int infer_scaleup_ranks(const std::vector<TopologyReport>& peers) {
     for (size_t begin = 0; begin < peers.size(); begin += num_scaleup_ranks)
         for (size_t rank = begin; rank < begin + num_scaleup_ranks; ++ rank)
             TORCH_CHECK(std::strcmp(peers[rank].instance, peers[begin].instance) == 0 and
-                        std::strcmp(peers[rank].plane, peers[begin].plane) == 0,
+                        (peers[begin].is_mesh != 0 or std::strcmp(peers[rank].plane, peers[begin].plane) == 0),
                         "group ranks [", begin, ", ", begin + num_scaleup_ranks, ") do not share a scale-up instance and endpoint plane");
     return num_scaleup_ranks;
 }
@@ -129,7 +161,7 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
     if (const auto cached = get_cached_topology(group))
         return *cached;
     if (group->getSize() == 1)
-        return cache_topology(group, {1, {}});
+        return cache_topology(group, {1, {}, false});
 
     // TODO: Replace the topoaddrinfo JSON probe when HCOMM exposes the local scale-up domain, plane and EID.
     // Include local errors in the exchange so a failed probe cannot leave peers waiting.
@@ -139,6 +171,7 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
         local = read_local_topology();
         std::memcpy(report.instance, local.instance.c_str(), local.instance.size() + 1);
         std::memcpy(report.plane, local.plane.c_str(), local.plane.size() + 1);
+        report.is_mesh = local.is_mesh ? 1 : 0;
     } catch (const std::exception& error) {
         std::snprintf(report.error, sizeof(report.error), "%s", error.what());
     }
@@ -149,7 +182,7 @@ Topology discover_topology(const ProcessGroup& group, const int num_timeout_secs
             errors += "rank " + std::to_string(rank) + ": " + peers[rank].error + "; ";
     TORCH_CHECK(errors.empty(), "scale-up topology discovery failed: ", errors);
     const auto num_scaleup_ranks = infer_scaleup_ranks(peers);
-    return cache_topology(group, {num_scaleup_ranks, local.eid});
+    return cache_topology(group, {num_scaleup_ranks, local.eid, local.is_mesh});
 }
 
 std::tuple<int, int> get_physical_domain_size(const ProcessGroup& group) {
