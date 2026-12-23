@@ -69,6 +69,15 @@ Training, inference prefill and decoding share the same `EPBuffer` interface and
 | `BucketBuffer` | Batched all-gather, reduce-scatter, all-reduce, send-recv and ring send-recv, registered storage, multiple groups and sessions for ordinary tensors |
 | `BufferAllocator`, `BufferBase`, `deep_ep.comm` | Allocation planning, buffer lifecycle, communicator queries, barriers and stream access |
 
+Within one scale-up domain on supported Ascend 950 hardware, operations with BF16 input and output, hidden size 7168, top-k 6 and 384 experts can use MTE when `num_max_tokens_per_rank` is between 1 and the limit below, inclusive. Dispatch, cached dispatch and combine share the same limit. Other configurations use the native EP kernels.
+
+| EP ranks | Maximum tokens per rank |
+| ---: | ---: |
+| 8 | 128 |
+| 16 | 32 |
+| 32 | 32 |
+| 64 | 16 |
+
 PP, Engram and Bucket are experimental; remaining work is listed under [Ongoing](#ongoing). EP requires `do_expand=True` and `allow_multiple_reduction=True`; `do_handle_copy` must remain `False`.
 
 Routing indices use `deep_ep.topk_idx_t`, currently fixed to `torch.int64`. Explicit RDMA service levels and QP counts are unsupported; leave `sl_idx=None` and QP arguments at their defaults. The NV-compatible `num_sms` argument selects AI cores on Ascend EP, with `0` selecting the default; cached dispatch and combine reuse the count saved in the handle.

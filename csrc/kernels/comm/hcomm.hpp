@@ -22,6 +22,7 @@
 #include <deep_ep/layout/common/context.hpp>
 
 #include "symmetric.hpp"
+#include "../../comm/decode_capabilities.hpp"
 #include "../../comm/topology.hpp"
 
 namespace deep_ep {
@@ -93,7 +94,8 @@ struct HCommContext {
                 const int& num_ranks, const int64_t& num_bytes,
                 const int& num_scaleup_jetties, const int& num_scaleout_jetties,
                 const int& num_cpu_timeout_secs, const bool& use_huge1g_page,
-                const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr):
+                const std::shared_ptr<symmetric::SymmetricMemory>& shared_memory = nullptr,
+                comm::DecodeCapabilities* decode_capabilities = nullptr):
         num_bytes(num_bytes),
         num_ranks(num_ranks), rank_idx(rank_idx) {
         EP_HOST_ASSERT(num_bytes > 0);
@@ -133,7 +135,11 @@ struct HCommContext {
                 local.scaleout = create_scaleout_endpoints();
             if (num_scaleup_ranks > 1)
                 create_scaleup_endpoints(topology.scaleup_eid, local);
-            const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
+            const auto gather = [&](const auto& entry) {
+                return comm::all_gather_fixed(group, entry, num_cpu_timeout_secs);
+            };
+            const auto peer_entries = decode_capabilities and num_scaleout_ranks == 1
+                ? decode_capabilities->exchange_endpoints(local, gather) : gather(local);
             if (num_scaleup_ranks > 1) {
                 acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
                 acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);

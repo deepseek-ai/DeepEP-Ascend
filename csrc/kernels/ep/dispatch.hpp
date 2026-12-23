@@ -101,7 +101,8 @@ static void launch_dispatch_copy_epilogue(void* buffer,
                                           const int& num_ub_bytes,
                                           const int& num_vec_cores,
                                           const int64_t& num_timeout_cycles,
-                                          const bool& do_barrier = true) {
+                                          const bool& do_barrier = true,
+                                          const bool& drain_jetties = true) {
     // Ascend dispatch epilogue is expand-only and non-hybrid.
     EP_HOST_ASSERT(num_vec_cores > 0);
     EP_HOST_ASSERT(num_ub_bytes > 0);
@@ -116,13 +117,13 @@ static void launch_dispatch_copy_epilogue(void* buffer,
 using namespace deep_ep;
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )", num_ranks, num_experts, num_topk,
         expert_alignment, cached_mode, do_zero_padding,
         num_vec_cores,
         num_hidden_bytes, num_sf_packs,
-        num_max_tokens_per_rank, num_ub_bytes, num_timeout_cycles, do_barrier));
+        num_max_tokens_per_rank, num_ub_bytes, num_timeout_cycles, do_barrier, drain_jetties ? num_vec_cores : 0));
 
     // Launch
     jit->launch(

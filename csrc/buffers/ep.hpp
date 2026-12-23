@@ -17,6 +17,7 @@
 #include <deep_ep/common/reduction.hpp>
 
 #include "base.hpp"
+#include "ep_mte.hpp"
 #include "../comm/api.hpp"
 #include "../utils/tensor.hpp"
 #include "../kernels/ep/api.hpp"
@@ -29,6 +30,7 @@ class EPBuffer: public BufferBase {
     int64_t num_lb_buffer_bytes;
     void* host_workspace = nullptr;
     void* mapped_host_workspace = nullptr;
+    std::shared_ptr<EPLowLatencyState> low_latency_state;
 
 public:
     std::shared_ptr<comm::Context> context;
@@ -43,10 +45,14 @@ public:
         EP_HOST_ASSERT(num_ranks <= kNumMaxEPRanks);
         EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAllocationAlignmentBytes == 0);
         EP_HOST_ASSERT(num_lb_buffer_bytes >= 0 and num_lb_buffer_bytes % kNumAllocationAlignmentBytes == 0);
+        auto capabilities = EPLowLatencyState::local_capabilities(num_ranks);
         context = std::make_shared<comm::Context>(
             group, rank_idx, num_ranks, sizeof(layout::EPSignals), num_buffer_bytes + num_lb_buffer_bytes, 0,
-            use_huge1g_page, num_cpu_timeout_secs, num_gpu_timeout_secs);
+            use_huge1g_page, num_cpu_timeout_secs, num_gpu_timeout_secs, nullptr,
+            capabilities.has_value() ? &*capabilities : nullptr);
         main_context = context;
+        if (capabilities and capabilities->mte_enabled)
+            low_latency_state = std::make_shared<EPLowLatencyState>();
         auto& workspace = *static_cast<layout::EPSignals*>(context->workspace);
         context->set_barrier_signals(&workspace.barrier_signals);
         lb_storage = torch::from_blob(
@@ -70,6 +76,8 @@ public:
         context->check_available();
         static_cast<layout::EPSignals*>(context->workspace)->reset();
         context->clear_error_status();
+        if (low_latency_state)
+            low_latency_state->reset();
     }
 
     void destroy() override {
@@ -78,6 +86,7 @@ public:
         ACL_CHECK(aclrtHostUnregister(host_workspace));
         ACL_CHECK(aclrtFreeHost(host_workspace));
         context->finalize();
+        low_latency_state.reset();
         lb_storage = torch::Tensor();
         destroyed = true;
     }
@@ -364,6 +373,21 @@ public:
             num_max_tokens_per_rank, hidden, num_sf_packs, num_topk,
             static_cast<int>(x.element_size()), context->num_ranks) <= num_buffer_bytes);
 
+        if (low_latency_state and not sf.has_value() and topk_idx.dim() == 2 and
+            low_latency_state->can_use_dispatch_mte(
+                context->num_ranks, num_max_tokens_per_rank, x.size(1), topk_idx.size(1),
+                num_experts, num_used_vec_cores, num_ub_bytes, cached_mode)) {
+            return ep_mte::dispatch(
+                context, low_latency_state, host_workspace, mapped_host_workspace,
+                x, topk_idx, topk_weights, cumulative_local_expert_recv_stats,
+                cached_num_recv_tokens, cached_num_expanded_tokens, cached_num_recv_tokens_per_expert_list,
+                cached_psum_num_recv_tokens_per_rank, cached_psum_num_recv_tokens_per_expert,
+                cached_num_unaligned_recv_tokens_per_expert, cached_dst_buffer_slot_idx,
+                cached_dst_gsge_idx, cached_recv_src_metadata, num_max_tokens_per_rank, num_experts,
+                expert_alignment, num_used_vec_cores, num_ub_bytes, async_with_compute_stream,
+                do_cpu_sync, do_zero_padding, defer_epilogue);
+        }
+
         // Handle tensors written by the dispatch notify path
         const auto int_options = at::TensorOptions(x.device()).dtype(torch::kInt);
         const auto metadata_send_buffer = torch::empty(
@@ -649,6 +673,15 @@ public:
         // Check buffer size
         EP_HOST_ASSERT(get_combine_buffer_size(
             context->num_ranks, num_max_tokens_per_rank, hidden, num_topk) <= num_buffer_bytes);
+
+        if (low_latency_state and not use_fp32_output and low_latency_state->can_use_combine_mte(
+                context->num_ranks, num_max_tokens_per_rank, x.size(1), combined_topk_idx.size(1),
+                num_experts, num_used_vec_cores, num_ub_bytes)) {
+            return ep_mte::combine(
+                context, low_latency_state, x, topk_weights, bias_0, bias_1, src_metadata, combined_topk_idx,
+                psum_num_recv_tokens_per_rank, num_experts, num_max_tokens_per_rank,
+                num_used_vec_cores, num_ub_bytes, async_with_compute_stream, defer_epilogue);
+        }
 
         const auto token_layout = get_combine_token_layout(
             hidden * static_cast<int>(sizeof(uint16_t)), num_topk);

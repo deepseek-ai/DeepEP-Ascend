@@ -178,7 +178,7 @@ template <int kNumRanks, int kNumExperts, int kNumTopk, int kExpertAlignment,
           bool kCachedMode, bool kDoZeroPadding,
           int kNumVecCores, int kNumHiddenBytes, int kNumSFPacks,
           int kNumMaxTokensPerRank, int kNumUBBytes,
-          int64_t kNumTimeoutCycles, bool kDoBarrier = true>
+          int64_t kNumTimeoutCycles, bool kDoBarrier = true, int kNumScaleupJetties = kNumVecCores>
 __global__ __vector__ void dispatch_copy_epilogue_impl(
     __gm__ void* buffer,
     __gm__ void* workspace,
@@ -200,7 +200,7 @@ __global__ __vector__ void dispatch_copy_epilogue_impl(
     const auto workspace_layout = layout::EPWorkspaceLayout(workspace);
     if constexpr (kDoBarrier)
         comm::scalar::barrier<
-            kNumRanks, kNumRanks, kNumTimeoutCycles, true, true, true, kNumVecCores, kNumVecCores>(
+            kNumRanks, kNumRanks, kNumTimeoutCycles, true, true, true, kNumVecCores, kNumScaleupJetties>(
                 workspace_layout.get_barrier_signals(), *device_context, vec_core_idx, rank_idx);
 
     EP_STATIC_ASSERT(kNumRanks <= kNumMaxEPRanks);
