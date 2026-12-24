@@ -39,7 +39,7 @@ public:
         main_context = context;
         auto& pp = *static_cast<layout::PPSignals*>(context->workspace);
         context->set_barrier_signals(&pp.barrier_signals);
-        storage = torch::from_blob(context->buffer, {num_storage_bytes}, [context = context](void*) {},
+        storage = at_npu::native::from_blob(context->buffer, {num_storage_bytes}, [context = context](void*) {},
                                    torch::TensorOptions().dtype(torch::kByte).device(TORCH_DEVICE_NPU));
     }
 
