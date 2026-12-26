@@ -156,9 +156,7 @@ def _map_unbalanced_ratio_to_factor(num_tokens: int, num_experts: int, num_ranks
         factor_mid = (factor_l + factor_r) / 2
         scores = _get_scores_by_factor(num_tokens, num_experts, num_ranks, factor_mid)
         _, topk_idx = torch.topk(scores, num_topk, dim=-1, largest=True, sorted=False)
-        rank_idx = topk_idx // num_experts_per_rank
-        one_hot = torch.nn.functional.one_hot(rank_idx, num_ranks)
-        counts = one_hot.any(dim=1).to(torch.float).sum(dim=0)
+        counts = _count_tokens_per_rank(topk_idx, num_experts_per_rank, num_ranks).float()
         if counts[0].item() > counts[1:].mean().item() * ratio:
             factor_r = factor_mid
         else:
@@ -175,13 +173,14 @@ def get_random_unbalanced_scores(num_tokens: int, num_experts: int, num_ranks: i
     return _get_scores_by_factor(num_tokens, num_experts, num_ranks, factor)
 
 
-# Synthetic mode
 def _count_tokens_per_rank(topk_idx: torch.Tensor, num_experts_per_rank: int, num_ranks: int) -> torch.Tensor:
+    """Count a token once per rank, even if it selects multiple local experts."""
     counts = torch.zeros((topk_idx.size(0), num_ranks), dtype=torch.int, device=topk_idx.device)
     counts.scatter_(1, topk_idx // num_experts_per_rank, 1)
     return counts.sum(dim=0)
 
 
+# Synthetic mode
 def _generate_synthetic_logits(num_tokens: int, num_experts: int) -> torch.Tensor:
     # Routing priors (obtained from real scores)
     # These are independent hyperparameters that can be tuned to match the real score distribution
