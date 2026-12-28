@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <type_traits>
 
 #include <deep_ep/common/compiled.hpp>
 #include <hcomm/hcomm.h>
@@ -176,6 +177,14 @@ struct HcommPeer {
     }
 };
 
+// CANN 9.3 renamed the URMA descriptor fields. Select the spelling from the
+// installed headers, including when an SDK backports the new names.
+template <typename T, typename = void>
+inline constexpr bool kSnakeCaseUrma = false;
+
+template <typename T>
+inline constexpr bool kSnakeCaseUrma<T, std::void_t<decltype(T::token_en)>> = true;
+
 struct HcommJetty {
     static constexpr uint32_t kNumWriteWQEBBs =
         (sizeof(AscendC::HcommUrmaSqeCtx) + sizeof(AscendC::HcommUrmaSgeCtx) + kNumWQEBBBytes - 1) /
@@ -245,7 +254,9 @@ struct HcommJetty {
     }
 
     template <bool kIsRead, bool kDoReduce, bool kWithNotify, bool kStrongPlacementOrder,
-              bool kInline = false, typename InlineT = int>
+              bool kInline = false, typename InlineT = int,
+              typename Sqe = AscendC::HcommUrmaSqeCtx, typename Notify = AscendC::HcommUrmaNotifyCtx,
+              typename Sge = AscendC::HcommUrmaSgeCtx>
     __aicore__ __forceinline__ void build_sqe(
             const HcommPeer& peer, __gm__ void* local_base,
             __gm__ void* remote_sym_ptr, __gm__ void* local_ptr, uint64_t num_bytes,
@@ -277,36 +288,48 @@ struct HcommJetty {
             remote_offset <= peer_info->remote_buffer_size and num_bytes <= peer_info->remote_buffer_size - remote_offset);
         const auto remote_addr = peer_info->remote_base_addr + remote_offset;
 
+        static_assert(sizeof(Sqe) == 48 && sizeof(Notify) == 32 && sizeof(Sge) == 16,
+                      "Unsupported URMA descriptor sizes");
+
+        // Most members are bit fields. Assign directly rather than binding references.
+#define EP_SET_URMA(ptr, legacy, current, value) \
+    do {                                         \
+        if constexpr (kSnakeCaseUrma<Sqe>)       \
+            (ptr)->current = (value);            \
+        else                                     \
+            (ptr)->legacy = (value);             \
+    } while (false)
+
         // Fill the SQE header
-        const auto sqe = reinterpret_cast<__ubuf__ AscendC::HcommUrmaSqeCtx*>(ub_sqe);
-        sqe->sqeBbIdx = 0;
+        const auto sqe = reinterpret_cast<__ubuf__ Sqe*>(ub_sqe);
+        EP_SET_URMA(sqe, sqeBbIdx, sqe_bb_idx, 0);
         sqe->flag = kOrdering | kFence | (request_cqe ? kRequestCQE : 0) | (kDoReduce ? kUdfFlag : 0) | (kInline ? kInlineFlag : 0);
         sqe->rsv0 = 0;
         sqe->nf = 0;
-        sqe->tokenEn = 1;
-        sqe->rmtJettyType = 1;
+        EP_SET_URMA(sqe, tokenEn, token_en, 1);
+        EP_SET_URMA(sqe, rmtJettyType, rmt_jetty_type, 1);
         sqe->owner = (current_head & kSQDepth) == 0 ? 1 : 0;
-        sqe->targetHint = 0;
+        EP_SET_URMA(sqe, targetHint, target_hint, 0);
         sqe->opcode = static_cast<uint32_t>(kIsRead ? AscendC::HcommUrmaOpCode::READ :
             (kWithNotify ? AscendC::HcommUrmaOpCode::WRITE_WITH_NOTIFY : AscendC::HcommUrmaOpCode::WRITE));
         sqe->rsv1 = 0;
-        sqe->inlineMsgLen = kInline ? sizeof(InlineT) : 0;
-        sqe->tpId = static_cast<uint32_t>(peer_info->tp_id_num_sges_remote_token_id);
-        sqe->sgeNum = kInline ? 0 : 1;
-        sqe->rmtJettyOrSegId = static_cast<uint32_t>(peer_info->tp_id_num_sges_remote_token_id >> 32);
+        EP_SET_URMA(sqe, inlineMsgLen, inline_msg_len, kInline ? sizeof(InlineT) : 0);
+        EP_SET_URMA(sqe, tpId, tp_id, static_cast<uint32_t>(peer_info->tp_id_num_sges_remote_token_id));
+        EP_SET_URMA(sqe, sgeNum, sge_num, kInline ? 0 : 1);
+        EP_SET_URMA(sqe, rmtJettyOrSegId, rmt_jetty_or_seg_id, static_cast<uint32_t>(peer_info->tp_id_num_sges_remote_token_id >> 32));
         sqe->rsv2 = 0;
-        sqe->rmtEidL = peer_info->remote_eid[0];
-        sqe->rmtEidH = peer_info->remote_eid[1];
-        sqe->rmtTokenValue = static_cast<uint32_t>(peer_info->remote_token_value_udf);
-        sqe->udfType = 0;
-        sqe->reduceDataType = kDoReduce ? 0x7U : 0;  // URMA FP32 encoding
-        sqe->reduceOpcode = kDoReduce ? 0xAU : 0;    // URMA SUM encoding
+        EP_SET_URMA(sqe, rmtEidL, rmt_eid_l, peer_info->remote_eid[0]);
+        EP_SET_URMA(sqe, rmtEidH, rmt_eid_h, peer_info->remote_eid[1]);
+        EP_SET_URMA(sqe, rmtTokenValue, rmt_token_value, static_cast<uint32_t>(peer_info->remote_token_value_udf));
+        EP_SET_URMA(sqe, udfType, udf_type, 0);
+        EP_SET_URMA(sqe, reduceDataType, reduce_data_type, kDoReduce ? 0x7U : 0);  // URMA FP32 encoding
+        EP_SET_URMA(sqe, reduceOpcode, reduce_opcode, kDoReduce ? 0xAU : 0);    // URMA SUM encoding
         sqe->rsv3 = 0;
-        sqe->rmtAddrLOrTokenId = static_cast<uint32_t>(remote_addr);
-        sqe->rmtAddrHOrTokenValue = static_cast<uint32_t>(remote_addr >> 32);
+        EP_SET_URMA(sqe, rmtAddrLOrTokenId, rmt_addr_l_or_token_id, static_cast<uint32_t>(remote_addr));
+        EP_SET_URMA(sqe, rmtAddrHOrTokenValue, rmt_addr_h_or_token_value, static_cast<uint32_t>(remote_addr >> 32));
 
         // Fill optional notify metadata
-        __ubuf__ uint8_t* ub_sge = ub_sqe + sizeof(AscendC::HcommUrmaSqeCtx);
+        __ubuf__ uint8_t* ub_sge = ub_sqe + sizeof(Sqe);
         if constexpr (kWithNotify) {
             EP_DEVICE_ASSERT(notify_sym_ptr != nullptr);
             const auto notify_offset =
@@ -314,32 +337,33 @@ struct HcommJetty {
             EP_DEVICE_ASSERT(notify_offset <= peer_info->remote_buffer_size and
                              sizeof(uint64_t) <= peer_info->remote_buffer_size - notify_offset);
             const auto remote_notify_addr = peer_info->remote_base_addr + notify_offset;
-            const auto notify = reinterpret_cast<__ubuf__ AscendC::HcommUrmaNotifyCtx*>(ub_sge);
-            notify->notifyTokenId = static_cast<uint32_t>(peer_info->tp_id_num_sges_remote_token_id >> 32);
+            const auto notify = reinterpret_cast<__ubuf__ Notify*>(ub_sge);
+            EP_SET_URMA(notify, notifyTokenId, notify_token_id, static_cast<uint32_t>(peer_info->tp_id_num_sges_remote_token_id >> 32));
             notify->rsv = 0;
-            notify->notifyTokenValue = static_cast<uint32_t>(peer_info->remote_token_value_udf);
-            notify->notifyAddrL = static_cast<uint32_t>(remote_notify_addr);
-            notify->notifyAddrH = static_cast<uint32_t>(remote_notify_addr >> 32);
-            notify->notifyDataL = static_cast<uint32_t>(notify_value);
-            notify->notifyDataH = static_cast<uint32_t>(notify_value >> 32);
+            EP_SET_URMA(notify, notifyTokenValue, notify_token_value, static_cast<uint32_t>(peer_info->remote_token_value_udf));
+            EP_SET_URMA(notify, notifyAddrL, notify_addr_l, static_cast<uint32_t>(remote_notify_addr));
+            EP_SET_URMA(notify, notifyAddrH, notify_addr_h, static_cast<uint32_t>(remote_notify_addr >> 32));
+            EP_SET_URMA(notify, notifyDataL, notify_data_l, static_cast<uint32_t>(notify_value));
+            EP_SET_URMA(notify, notifyDataH, notify_data_h, static_cast<uint32_t>(notify_value >> 32));
             notify->rsv2[0] = 0;
             notify->rsv2[1] = 0;
-            ub_sge += sizeof(AscendC::HcommUrmaNotifyCtx);
+            ub_sge += sizeof(Notify);
         }
 
         if constexpr (kInline) {
             // Keep inline data within a single WQEBB.
             EP_STATIC_ASSERT(
-                sizeof(InlineT) <= kNumWQEBBBytes - sizeof(AscendC::HcommUrmaSqeCtx),
+                sizeof(InlineT) <= kNumWQEBBBytes - sizeof(Sqe),
                 "inline data exceeds single-WQEBB capacity");
             *reinterpret_cast<__ubuf__ InlineT*>(ub_sge) = inline_data;
         } else {
             // The local SGE is the READ destination or WRITE source.
-            const auto sge = reinterpret_cast<__ubuf__ AscendC::HcommUrmaSgeCtx*>(ub_sge);
+            const auto sge = reinterpret_cast<__ubuf__ Sge*>(ub_sge);
             sge->len = static_cast<uint32_t>(num_bytes);
-            sge->tokenId = 0;
+            EP_SET_URMA(sge, tokenId, token_id, 0);
             sge->va = reinterpret_cast<uint64_t>(local_ptr);
         }
+#undef EP_SET_URMA
     }
 
     __aicore__ __forceinline__ void copy_sqe_to_sq(
